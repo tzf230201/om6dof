@@ -226,6 +226,7 @@ private:
   bool fail_safe_triggered_{false};
   BusHealthState bus_health_;
   bool auto_enable_torque_on_start_{true};
+  int startup_torque_enable_delay_ms_{0};
   bool restrict_critical_write_service_{false};
   bool torque_off_diagnostic_mode_{false};
   bool torque_state_feedback_valid_{false};

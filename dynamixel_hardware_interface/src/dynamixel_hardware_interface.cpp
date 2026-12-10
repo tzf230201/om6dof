@@ -261,6 +261,11 @@ hardware_interface::CallbackReturn DynamixelHardware::on_init(
       info_.hardware_parameters.at("auto_enable_torque_on_start") == "true";
   }
 
+  const auto startup_delay = info_.hardware_parameters.find("startup_torque_enable_delay_ms");
+  if (startup_delay != info_.hardware_parameters.end()) {
+    startup_torque_enable_delay_ms_ = std::stoi(startup_delay->second);
+  }
+
   if (info_.hardware_parameters.find("restrict_critical_write_service") !=
     info_.hardware_parameters.end())
   {
@@ -890,19 +895,38 @@ hardware_interface::CallbackReturn DynamixelHardware::start()
   } else if (torque_enabled_comm_id_id_.size() > 0) {
     RCLCPP_INFO_STREAM(logger_, "Enabling torque for Dynamixels");
     bool enabled = false;
-    for (int i = 0; i < 10; i++) {
-      if (dxl_comm_->DynamixelEnable(torque_enabled_comm_id_id_) == DxlError::OK) {
-        enabled = true;
-        break;
+    if (startup_torque_enable_delay_ms_ > 0) {
+      enabled = true;
+      for (const auto & device : torque_enabled_comm_id_id_) {
+        if (&device != &torque_enabled_comm_id_id_.front()) {
+          std::this_thread::sleep_for(
+            std::chrono::milliseconds(startup_torque_enable_delay_ms_));
+          // Refresh the bus watchdog using the seeded hold positions before enabling the next motor.
+          if (dxl_comm_->WriteMultiDxlData() != DxlError::OK) {
+            enabled = false;
+            break;
+          }
+        }
+        if (dxl_comm_->DynamixelEnable({device}) != DxlError::OK) {
+          enabled = false;
+          break;
+        }
       }
-      RCLCPP_ERROR_STREAM(logger_, "Failed to enable torque for Dynamixels, retry...");
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } else {
+      for (int i = 0; i < 10; i++) {
+        if (dxl_comm_->DynamixelEnable(torque_enabled_comm_id_id_) == DxlError::OK) {
+          enabled = true;
+          break;
+        }
+        RCLCPP_ERROR_STREAM(logger_, "Failed to enable torque for Dynamixels, retry...");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
     }
     if (!enabled) {
       (void)dxl_comm_->DynamixelDisable(torque_enabled_comm_id_id_);
       dxl_torque_state_ = dxl_comm_->GetDxlTorqueState();
       dxl_torque_status_ = TORQUE_DISABLED;
-      RCLCPP_ERROR(logger_, "Failed to enable Dynamixel torque after 10 attempts");
+      RCLCPP_ERROR(logger_, "Failed to complete Dynamixel startup torque enable");
       return hardware_interface::CallbackReturn::ERROR;
     }
     dxl_torque_state_ = dxl_comm_->GetDxlTorqueState();

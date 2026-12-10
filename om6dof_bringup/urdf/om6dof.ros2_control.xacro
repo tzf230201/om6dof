@@ -41,6 +41,7 @@
       <xacro:unless value="${use_fake_hardware}">
         <hardware>
           <plugin>dynamixel_hardware_interface/DynamixelHardware</plugin>
+          <param name="startup_torque_enable_delay_ms">100</param>
           <param name="port_name">${port_name}</param>
           <param name="baud_rate">${baudrate}</param>
           <param name="error_timeout_ms">500</param>
