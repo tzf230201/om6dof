@@ -73,6 +73,8 @@ def _adapter(remote_enabled=False):
     node.remote_enabled = remote_enabled
     node.control_mode = MODE_JOINT
     node.f1_destination = MODE_READY if remote_enabled else None
+    node.f3_armed = False
+    node.f3_pressed_at = None
     node.mode_request_pending_until = 0.0
     node.remote_waiting_for_neutral = True
     node.keys = 0
@@ -191,46 +193,43 @@ def test_force_mode_maps_input_to_direction_only():
                                              (0.0, 0.0, 0.0, 1.0)) == [1.0] * 6
 
 
-def test_f3_is_always_a_release_request_even_while_autonomous(monkeypatch):
-    """No ownership handshake any more: F3 only ever releases to autonomous.
+def test_f3_hold_restarts_once_across_both_sources(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(teleop_node.time, "monotonic", lambda: now[0])
+    node = _adapter()
+    restarts = []
+    node._restart_stack = lambda: restarts.append(now[0])
 
-    Acquiring remote control happens automatically on real manual input
-    (handled by om6dof_controller), not through this button.
-    """
-    monkeypatch.setattr(teleop_node.time, "monotonic", lambda: 100.0)
-    node = _adapter(remote_enabled=False)
+    for _ in range(24):
+        _sample(node, BTN_F3)
+        now[0] += 0.125
+    assert restarts == []
 
+    _sample(node, 0)
+    now[0] += 0.125
     _sample(node, BTN_F3)
+    now[0] += 0.125
+    _sample(node, 0)
+    assert restarts == []
 
-    assert [msg.data for msg in node.operation_pub.messages] == [MODE_AUTONOMOUS]
-    assert node.remote_enabled is False
-
-    node._on_remote_state(Bool(data=True))
-    assert node.remote_enabled is True
-    assert node.control_mode == MODE_JOINT
-    assert node.f1_destination == MODE_READY
-    assert node.remote_waiting_for_neutral is True
-
-
-def test_duplicate_f3_from_both_unitree_sources_is_one_request(monkeypatch):
-    monkeypatch.setattr(teleop_node.time, "monotonic", lambda: 100.0)
-    node = _adapter(remote_enabled=False)
-
-    _sample(node, BTN_F3, "lowstate")
-    _sample(node, BTN_F3, "event")
-
-    assert [msg.data for msg in node.operation_pub.messages] == [MODE_AUTONOMOUS]
+    for _ in range(24):
+        now[0] += 0.125
+        _sample(node, BTN_F3, "lowstate")
+        _sample(node, BTN_F3, "event")
+    assert len(restarts) == 1
+    assert node.operation_pub.messages == []
 
 
-def test_f3_has_priority_over_mode_buttons_pressed_in_same_sample(monkeypatch):
-    monkeypatch.setattr(teleop_node.time, "monotonic", lambda: 100.0)
+def test_f3_with_other_buttons_does_not_restart_or_change_mode(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(teleop_node.time, "monotonic", lambda: now[0])
     node = _adapter(remote_enabled=True)
+    _sample(node, 0)
+    for _ in range(12):
+        now[0] += 0.25
+        _sample(node, BTN_F3 | BTN_SELECT | BTN_F1)
 
-    _sample(node, BTN_F3 | BTN_SELECT | BTN_F1)
-
-    assert [msg.data for msg in node.operation_pub.messages] == [
-        MODE_AUTONOMOUS
-    ]
+    assert node.operation_pub.messages == []
     assert node.control_mode == MODE_JOINT
 
 
@@ -239,7 +238,7 @@ def test_select_cycles_through_force_mode(monkeypatch):
     monkeypatch.setattr(teleop_node.time, "monotonic", lambda: now[0])
     node = _adapter(remote_enabled=True)
 
-    expected = [MODE_CARTESIAN, MODE_CYLINDRICAL, teleop_node.MODE_SEMI_CYLINDRICAL, MODE_FORCE, MODE_JOINT]
+    expected = [MODE_CARTESIAN, MODE_CYLINDRICAL, teleop_node.MODE_CUSTOM, MODE_FORCE, MODE_JOINT]
     for mode in expected:
         _sample(node, BTN_SELECT)
         assert node.operation_pub.messages[-1].data == mode
@@ -251,22 +250,20 @@ def test_select_cycles_through_force_mode(monkeypatch):
     assert [msg.data for msg in node.operation_pub.messages] == expected
 
 
-def test_f1_alternates_from_ready_to_startup_and_back_after_confirmation(
-    monkeypatch,
-):
+def test_first_f1_after_remote_state_requests_ready_then_startup(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(teleop_node.time, "monotonic", lambda: now[0])
-    node = _adapter(remote_enabled=True)
+    node = _adapter(remote_enabled=False)
+    node._on_remote_state(Bool(data=True))
 
     _sample(node, BTN_F1)
-    assert node.operation_pub.messages[-1].data == MODE_STARTUP
-    node._on_operation_state(String(data=MODE_STARTUP))
+    assert node.operation_pub.messages[-1].data == MODE_READY
 
     now[0] += 0.01
     _sample(node, 0)
     now[0] += 0.01
     _sample(node, BTN_F1)
-    assert node.operation_pub.messages[-1].data == MODE_READY
+    assert node.operation_pub.messages[-1].data == MODE_STARTUP
     assert node.control_mode == MODE_JOINT
 
 
@@ -392,7 +389,7 @@ def test_gamepad_semi_uses_x_and_b_for_roll_not_right_stick():
     node = _adapter(remote_enabled=True)
     node.input_source = 'gamepad'
     node.gamepad = Stick()
-    node.control_mode = teleop_node.MODE_SEMI_CYLINDRICAL
+    node.control_mode = teleop_node.MODE_CUSTOM
     node._stick_velocity_locked()
     node.gamepad.axes[3] = 1.0
     values, _, _ = node._stick_velocity_locked()
@@ -421,7 +418,7 @@ def test_custom_gamepad_drone_mode_two_stick_mapping():
     node = _adapter(remote_enabled=True)
     node.input_source = 'gamepad'
     node.gamepad = Stick()
-    node.control_mode = teleop_node.MODE_SEMI_CYLINDRICAL
+    node.control_mode = teleop_node.MODE_CUSTOM
     node._stick_velocity_locked()
     node.gamepad.axes[1] = -1.0  # left stick up
     assert node._stick_velocity_locked()[0][:3] == pytest.approx([0, 0, .03])
@@ -452,7 +449,7 @@ def test_force_f710_matches_custom_direction_for_every_control(axis, value, butt
     node = _adapter(remote_enabled=True)
     node.input_source = 'gamepad'
     node.gamepad = Stick()
-    node.control_mode = teleop_node.MODE_SEMI_CYLINDRICAL
+    node.control_mode = teleop_node.MODE_CUSTOM
     node._stick_velocity_locked()
     node.gamepad.axes[axis] = value
     custom = node._stick_velocity_locked()[0]

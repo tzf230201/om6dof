@@ -21,6 +21,7 @@ import math
 import os
 import select
 import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -48,7 +49,7 @@ from om6dof_controllers.control_math import (
     MODE_JOINT,
     MODE_READY,
     MODE_REST,
-    MODE_SEMI_CYLINDRICAL,
+    MODE_CUSTOM,
     MODE_STARTUP,
 )
 
@@ -61,6 +62,7 @@ BTN_R2 = 1 << 4
 BTN_L2 = 1 << 5
 BTN_F1 = 1 << 6
 BTN_F3 = 1 << 7
+F3_RESTART_HOLD_SECONDS = 2.0
 BTN_A = 1 << 8
 BTN_B = 1 << 9
 BTN_X = 1 << 10
@@ -73,7 +75,7 @@ BTN_LEFT = 1 << 15
 
 def _next_teleop_mode(mode: str) -> str:
     """Cycle jog frames plus the separately armed Cartesian-wrench mode."""
-    modes = (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL, MODE_FORCE)
+    modes = (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM, MODE_FORCE)
     try:
         return modes[(modes.index(mode) + 1) % len(modes)]
     except ValueError:
@@ -237,9 +239,9 @@ class TeleopNode(Node):
             "remote_enabled_state_topic", "/om6dof/remote_enabled/state"
         )
         self.declare_parameter("publish_rate_hz", 50.0)
-        self.declare_parameter("input_source", "gamepad")
+        self.declare_parameter("input_source", "go2w")
         self.declare_parameter("keyboard_pulse_seconds", 0.15)
-        self.declare_parameter("speed_scale", 1.0)
+        self.declare_parameter("speed_scale", 5.0)
         self.declare_parameter("speed_scale_min", 0.15)
         self.declare_parameter("speed_scale_max", 5.0)
         self.declare_parameter("speed_scale_step", 1.0)
@@ -370,8 +372,10 @@ class TeleopNode(Node):
 
         self.lock = threading.RLock()
         self.remote_enabled = False
-        self.control_mode = MODE_SEMI_CYLINDRICAL
+        self.control_mode = MODE_CUSTOM
         self.f1_destination: Optional[str] = None
+        self.f3_armed = False
+        self.f3_pressed_at: Optional[float] = None
         self.mode_request_pending_until = 0.0
         self.remote_waiting_for_neutral = True
         self.keys = 0
@@ -535,7 +539,7 @@ class TeleopNode(Node):
             first -= linear
         second_speed = (
             self.cylindrical_theta_speed
-            if self.control_mode in (MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
+            if self.control_mode in (MODE_CYLINDRICAL, MODE_CUSTOM)
             else linear
         )
         second = second_speed if keys & BTN_LEFT else 0.0
@@ -620,6 +624,7 @@ class TeleopNode(Node):
     ) -> None:
         operation_request = None
         gripper = None
+        restart = False
         with self.lock:
             now = time.monotonic()
             keys = int(keys) & 0xFFFF
@@ -629,6 +634,11 @@ class TeleopNode(Node):
             ):
                 self.get_logger().warn(f"invalid {source} remote axes ignored")
                 return
+
+            last_remote_sample = max(self.last_lowstate_remote, self.last_event_remote)
+            if now - last_remote_sample > self.remote_timeout:
+                self.f3_armed = False
+                self.f3_pressed_at = None
 
             if source == "lowstate":
                 previous_source_keys = self.lowstate_keys
@@ -672,13 +682,20 @@ class TeleopNode(Node):
                 self.last_remote_action[button] = now
                 return True
 
-            # No ownership handshake: the controller auto-acquires remote
-            # control on any real motion/mode/gripper request and
-            # auto-releases it back to autonomous when idle. F3 is now just
-            # an explicit "give it back to autonomous right now" panic
-            # control, not a toggle.
-            if accepted_rising(BTN_F3):
-                operation_request = MODE_AUTONOMOUS
+            if not self.keys & BTN_F3:
+                self.f3_armed = True
+                self.f3_pressed_at = None
+
+            if keys & BTN_F3 or self.keys & BTN_F3:
+                if self.keys != BTN_F3 or any(self._deadzone(axis) for axis in self.axes):
+                    self.f3_pressed_at = None
+                elif self.f3_armed:
+                    if self.f3_pressed_at is None:
+                        self.f3_pressed_at = now
+                    elif now - self.f3_pressed_at >= F3_RESTART_HOLD_SECONDS:
+                        self.f3_armed = False
+                        self.f3_pressed_at = None
+                        restart = True
 
             elif accepted_rising(BTN_SELECT):
                 self.control_mode = _next_teleop_mode(self.control_mode)
@@ -691,12 +708,13 @@ class TeleopNode(Node):
                     if self.f1_destination == MODE_READY
                     else MODE_READY
                 )
+                self.f1_destination = operation_request
                 self.control_mode = MODE_JOINT
                 self.remote_waiting_for_neutral = True
 
-            if accepted_rising(BTN_L1):
+            if not (keys | self.keys) & BTN_F3 and accepted_rising(BTN_L1):
                 gripper = "open"
-            if accepted_rising(BTN_L2):
+            if not (keys | self.keys) & BTN_F3 and accepted_rising(BTN_L2):
                 gripper = "close"
 
             # Arming does not wait on any ownership state any more; the offset
@@ -709,6 +727,9 @@ class TeleopNode(Node):
                         "remote motion armed after neutral input"
                     )
 
+        if restart:
+            self._restart_stack()
+
         if operation_request is not None:
             self.operation_pub.publish(String(data=operation_request))
             self.get_logger().info(
@@ -716,6 +737,18 @@ class TeleopNode(Node):
             )
         if gripper is not None:
             self._publish_gripper(gripper)
+
+    def _restart_stack(self) -> None:
+        self.get_logger().warn("F3 held: requesting OM6DOF hardware stack restart")
+        try:
+            subprocess.run(
+                ["sudo", "-n", "/usr/bin/systemctl", "--no-block", "restart",
+                 "om6dof-hardware.service"],
+                check=True,
+                timeout=3.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.get_logger().error(f"OM6DOF restart request failed: {exc}")
 
     def _on_web_input(self, msg: String) -> None:
         """Accept raw browser-stick input; this node alone maps it to arm cmd."""
@@ -725,7 +758,7 @@ class TeleopNode(Node):
             pair = int(data["axis_pair"])
             x, y = float(data["x"]), float(data["y"])
             scale = float(data.get("scale", 1.0))
-            if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL, MODE_FORCE):
+            if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM, MODE_FORCE):
                 raise ValueError("invalid mode")
             if pair not in (0, 1, 2) or not all(
                 math.isfinite(value) and -1.0 <= value <= 1.0 for value in (x, y)
@@ -756,7 +789,7 @@ class TeleopNode(Node):
             MODE_JOINT: ((0.25, 0.25),) * 3,
             MODE_CARTESIAN: ((0.03, 0.03), (0.03, 0.35), (0.35, 0.35)),
             MODE_CYLINDRICAL: ((0.025, 0.20), (0.025, 0.35), (0.35, 0.35)),
-            MODE_SEMI_CYLINDRICAL: ((0.025, 0.20), (0.025, 0.35), (0.35, 0.0)),
+            MODE_CUSTOM: ((0.025, 0.20), (0.025, 0.35), (0.35, 0.0)),
         }
         x_speed, y_speed = speed_pairs[self.control_mode][data["axis_pair"]]
         result = [0.0] * 6
@@ -771,7 +804,6 @@ class TeleopNode(Node):
             self.remote_enabled = bool(msg.data)
             self.mode_request_pending_until = 0.0
             if self.remote_enabled and not previous:
-                self.f1_destination = MODE_READY
                 self.remote_waiting_for_neutral = True
 
     def _on_operation_state(self, msg: String) -> None:
@@ -779,7 +811,7 @@ class TeleopNode(Node):
         with self.lock:
             if mode == MODE_AUTONOMOUS:
                 self.mode_request_pending_until = 0.0
-            elif mode in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL, MODE_FORCE):
+            elif mode in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM, MODE_FORCE):
                 changed = mode != self.control_mode
                 self.control_mode = mode
                 if changed:
@@ -853,6 +885,8 @@ class TeleopNode(Node):
         old_source = self.input_source
         with self.lock:
             self.input_source = requested
+            self.f3_armed = False
+            self.f3_pressed_at = None
             self.keys = 0
             self.axes = (0.0, 0.0, 0.0, 0.0)
             self.lowstate_keys = 0
@@ -931,6 +965,7 @@ class TeleopNode(Node):
                     MODE_STARTUP if self.f1_destination == MODE_READY
                     else MODE_READY
                 )
+                self.f1_destination = operation
                 self.control_mode = MODE_JOINT
                 self.remote_waiting_for_neutral = True
             elif key == "[":
@@ -955,7 +990,7 @@ class TeleopNode(Node):
                     if key in keys:
                         index, sign = keys[key]
                         speed = (self.cylindrical_theta_speed if index == 1
-                                 and self.control_mode in (MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
+                                 and self.control_mode in (MODE_CYLINDRICAL, MODE_CUSTOM)
                                  else self.cartesian_linear_speed if index < 3
                                  else self.cartesian_angular_speed)
                         vector[index] = sign * speed
@@ -1032,14 +1067,14 @@ class TeleopNode(Node):
             elif 4 in new:
                 gripper = "open"
             # F710 is spatial: protect against a misleading JOINT mapping.
-            if self.control_mode not in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL, MODE_FORCE):
+            if self.control_mode not in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM, MODE_FORCE):
                 return [0.0] * 6, operation, gripper
 
             def trigger(index: int) -> float:
                 return max(0.0, min(1.0, (axes[index] + 1.0) / 2.0))
 
-            second = 0.20 if self.control_mode in (MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL) else 0.03
-            if self.control_mode in (MODE_SEMI_CYLINDRICAL, MODE_FORCE):
+            second = 0.20 if self.control_mode in (MODE_CYLINDRICAL, MODE_CUSTOM) else 0.03
+            if self.control_mode in (MODE_CUSTOM, MODE_FORCE):
                 # F710 X=2 and B=1; right-stick horizontal no longer drives roll.
                 roll = float((1 in buttons) - (2 in buttons)) * 0.35
                 pitch = float((0 in buttons) - (3 in buttons)) * 0.35
@@ -1067,7 +1102,7 @@ class TeleopNode(Node):
                 gripper = "close"
             elif 2 in new:
                 gripper = "open"
-            if self.control_mode not in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL, MODE_FORCE):
+            if self.control_mode not in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM, MODE_FORCE):
                 return [0.0] * 6, operation, gripper
             if self.control_mode == MODE_FORCE:
                 sign = lambda value: float((value > 0.0) - (value < 0.0))
@@ -1080,7 +1115,7 @@ class TeleopNode(Node):
                 ], operation, gripper
             z = float((1 if 1 in buttons else 0) -
                       (1 if 0 in buttons else 0))
-            second = 0.20 if self.control_mode in (MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL) else 0.03
+            second = 0.20 if self.control_mode in (MODE_CYLINDRICAL, MODE_CUSTOM) else 0.03
             values = [
                 -self._deadzone(axes[5]) * 0.03,
                 -self._deadzone(axes[4]) * second,

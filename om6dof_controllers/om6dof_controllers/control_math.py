@@ -39,13 +39,13 @@ MOTION_MODES = (
     MODE_JOINT,
     MODE_CARTESIAN,
     MODE_CYLINDRICAL,
-    MODE_SEMI_CYLINDRICAL,
+    MODE_CUSTOM,
 )
 # Modes driven through IK rather than joint-by-joint, and the subset that
 # integrates position in cylindrical coordinates. Naming them once keeps a
 # new mode from silently missing one of the branches that test for them.
-COORDINATE_MODES = (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
-CYLINDRICAL_MODES = (MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
+COORDINATE_MODES = (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM)
+CYLINDRICAL_MODES = (MODE_CYLINDRICAL, MODE_CUSTOM)
 OPERATION_MODES = (
     MODE_AUTONOMOUS,
     *MOTION_MODES,
@@ -75,11 +75,11 @@ def normalize_operation_mode(value: str) -> str:
         "SILINDER": MODE_CYLINDRICAL,
         "SILINDRIS": MODE_CYLINDRICAL,
         "CUSTOM": MODE_CUSTOM,
-        "SEMI": MODE_SEMI_CYLINDRICAL,
-        "SEMI_CYL": MODE_SEMI_CYLINDRICAL,
-        "SEMI_CYLINDER": MODE_SEMI_CYLINDRICAL,
-        "SEMI_CYLINDRICAL": MODE_SEMI_CYLINDRICAL,
-        "SEMI_SILINDER": MODE_SEMI_CYLINDRICAL,
+        "SEMI": MODE_CUSTOM,
+        "SEMI_CYL": MODE_CUSTOM,
+        "SEMI_CYLINDER": MODE_CUSTOM,
+        "SEMI_CYLINDRICAL": MODE_CUSTOM,
+        "SEMI_SILINDER": MODE_CUSTOM,
         "FORCE": MODE_FORCE,
         "WRENCH": MODE_FORCE,
         "CARTESIAN_FORCE": MODE_FORCE,
@@ -289,7 +289,7 @@ def rotation_to_zyx(matrix: Sequence[Sequence[float]]) -> tuple:
 def semi_cylindrical_rotation(
     theta: float, roll: float, pitch: float, yaw_offset: float
 ) -> np.ndarray:
-    """Orientation for MODE_SEMI_CYLINDRICAL at cylindrical angle ``theta``.
+    """Orientation for MODE_CUSTOM at cylindrical angle ``theta``.
 
     Yaw is measured relative to theta, so sweeping around the cylinder axis
     carries the heading along and leaves pitch and roll untouched.

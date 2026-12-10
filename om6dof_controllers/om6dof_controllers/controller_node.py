@@ -56,7 +56,7 @@ from .control_math import (
     MODE_JOINT,
     MODE_READY,
     MODE_REST,
-    MODE_SEMI_CYLINDRICAL,
+    MODE_CUSTOM,
     MODE_STARTUP,
     MOTION_MODES,
     clamp_positions,
@@ -314,7 +314,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
 
         self.lock = threading.RLock()
         self.motion_mode = MODE_JOINT
-        self.last_coordinate_mode = MODE_SEMI_CYLINDRICAL
+        self.last_coordinate_mode = MODE_CUSTOM
 
         # The one thing this node owns and publishes.
         self.offset = np.zeros(6)
@@ -448,7 +448,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
         self._initialize_ik()
         if self.ik is not None:
             # Jog from the current pose; READY is a pose request, not an unlock.
-            self.motion_mode = MODE_SEMI_CYLINDRICAL
+            self.motion_mode = MODE_CUSTOM
         self._initialize_admittance()
         self.create_timer(self.nominal_dt, self._tick)
         self._publish_state()
@@ -596,7 +596,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
         if abs(feedback[3]) > 0.01 or abs(reference[3] + self.offset[3]) > 0.01:
             return
         self._ready_pending = False
-        self._set_motion_mode_locked(MODE_SEMI_CYLINDRICAL, 'READY complete')
+        self._set_motion_mode_locked(MODE_CUSTOM, 'READY complete')
 
     def _ready_goal_response(self, generation, future) -> None:
         with self.lock:
@@ -714,7 +714,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
             )
             linear = limit_norm(linear, self.max_cartesian_linear_velocity)
 
-        if self.motion_mode == MODE_SEMI_CYLINDRICAL:
+        if self.motion_mode == MODE_CUSTOM:
             # Only roll steers the wrist here; pitch and yaw are direct joint
             # nudges applied by the caller, so leaving them on the twist as
             # well would have IK and the nudge pulling the same joints apart.
@@ -746,7 +746,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
         if self.ik is None:
             return np.zeros(6)
         try:
-            if self.motion_mode == MODE_SEMI_CYLINDRICAL:
+            if self.motion_mode == MODE_CUSTOM:
                 q = np.asarray(feedback, dtype=float)
                 coordinates = self.ik.semi_cylindrical_fk(q, self.cylindrical_origin_xy)
                 if coordinates[0] < self.cylindrical_min_radius:
@@ -806,7 +806,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
             delta = joint_velocity * dt
             return delta
         except Exception as exc:
-            if self.motion_mode == MODE_SEMI_CYLINDRICAL:
+            if self.motion_mode == MODE_CUSTOM:
                 self._custom_z_target = None
             self.get_logger().error(
                 f"coordinate jog failed; holding offset: {exc}",
@@ -899,7 +899,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
                 f"{source} request rejected: IK is unavailable"
             )
             return False
-        if mode == MODE_SEMI_CYLINDRICAL:
+        if mode == MODE_CUSTOM:
             feedback = self._joint_vector_locked()
             if feedback is None or not self._joint_state_fresh_locked(time.monotonic()):
                 self.get_logger().warn(
@@ -1372,12 +1372,12 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
             ))
         if (
             self.target_goal is not None
-            and self.target_mode in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
+            and self.target_mode in (MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM)
             and self.ik is not None
         ):
             try:
                 goal = self.target_goal
-                if self.target_mode == MODE_SEMI_CYLINDRICAL:
+                if self.target_mode == MODE_CUSTOM:
                     actual = np.asarray(current['semi_cylindrical'])
                     error = self.ik._semi_error(np.asarray(goal), actual)
                     ep = math.hypot(float(error[0]), float(error[2]))
@@ -1395,7 +1395,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
                         goal[2],
                     ])
                     rotation = rotation_from_zyx(*goal[3:])
-                if self.target_mode != MODE_SEMI_CYLINDRICAL and "joint" in current:
+                if self.target_mode != MODE_CUSTOM and "joint" in current:
                     ep, er = pose_error(
                         self.ik, current["joint"], position, rotation
                     )
@@ -1505,7 +1505,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
 
             mode = str(request.get("mode", "")).strip().upper()
             if mode in ('SEMI', 'SEMI_CYL', 'SEMI_CYLINDER', 'SEMI_CYLINDRICAL', 'SEMI_SILINDER'):
-                mode = MODE_SEMI_CYLINDRICAL
+                mode = MODE_CUSTOM
             try:
                 values = [float(value) for value in request.get("values", [])]
                 reach_duration = float(
@@ -1515,8 +1515,8 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
                 values = []
                 reach_duration = self.target_reach_duration
             if (
-                mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_SEMI_CYLINDRICAL)
-                or len(values) != (5 if mode == MODE_SEMI_CYLINDRICAL else 6)
+                mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CYLINDRICAL, MODE_CUSTOM)
+                or len(values) != (5 if mode == MODE_CUSTOM else 6)
                 or not all(math.isfinite(value) for value in values)
             ):
                 self._publish_target_status_locked(
@@ -1557,7 +1557,7 @@ class OM6DOFController(AdmittanceTargetMixin, Node):
                     "rejected", "Target rejected: inverse kinematics is unavailable."
                 )
                 return
-            elif mode == MODE_SEMI_CYLINDRICAL:
+            elif mode == MODE_CUSTOM:
                 try:
                     if values[0] < self.cylindrical_min_radius:
                         raise ValueError('cylindrical radius is too small')
